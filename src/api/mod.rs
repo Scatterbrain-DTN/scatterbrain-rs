@@ -18,6 +18,6 @@ pub mod proto {
 
 #[cfg(feature = "flutter")]
 pub mod frb {
-    pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.11.1";
+    pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.14.0-beta.2";
     flutter_rust_bridge::frb_generated_default_handler!();
 }
