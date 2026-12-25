@@ -1,13 +1,11 @@
 use std::sync::Arc;
 
 use super::error::Error;
-use super::response::ToUuid;
 use super::serialize::ProtoStream;
 pub use super::types::DartFuture;
 pub use super::types::DartSyncFuture;
 
 pub use super::types::{CryptoConfig, ImportIdentityState};
-use super::types::{PairingAck, PairingInitiate};
 pub use super::{error::SbResult, mdns::HostRecord};
 pub use crate::crypto::SessionState;
 use crate::crypto::{CryptoMessageWrapper, EncodeB64, KxSession, Session};
@@ -21,6 +19,7 @@ use bip39::Mnemonic;
 use chrono::NaiveDateTime;
 use dryoc::constants::CRYPTO_GENERICHASH_BYTES_MIN;
 use dryoc::generichash::{GenericHash, Key};
+use dryoc::keypair::StackKeyPair as KeyPair;
 use dryoc::kx::PublicKey;
 use dryoc::types::StackByteArray;
 pub use flutter_rust_bridge::{frb, DartFnFuture};
@@ -51,6 +50,7 @@ pub struct PairingSession {
     pub(crate) state: SessionState,
     pub session: Uuid,
     pub(crate) kx_session: KxSession,
+    pub(crate) ephemeral: KeyPair,
     pub(crate) remotekey: PublicKey,
 
     pub(crate) stream: Box<dyn ProtoStreamTrait + Send + Sync>,
@@ -60,6 +60,7 @@ pub struct TryPairConfirm {
     pub(crate) state: SessionState,
     pub(crate) session: Uuid,
     pub(crate) kx_session: KxSession,
+    pub(crate) ephemeral: KeyPair,
     pub(crate) remotekey: PublicKey,
 }
 
@@ -76,6 +77,7 @@ impl PairingSession {
             state: self.state,
             session: self.session,
             kx_session: self.kx_session,
+            ephemeral: self.ephemeral,
             remotekey: self.remotekey,
         };
         let s = self.stream.try_pair_confirm(confirm, accept).await?;
@@ -99,6 +101,7 @@ impl From<PairingSession> for TryPairConfirm {
             state: value.state,
             session: value.session,
             kx_session: value.kx_session,
+            ephemeral: value.ephemeral,
             remotekey: value.remotekey,
         }
     }
@@ -263,26 +266,30 @@ where
                 let mut ack = PairingSynAck::default();
                 ack.success = true;
                 self.write_message(
-                    CryptoMessageWrapper::new_message(&ack, session.kx_session.rx_as_array())?
+                    CryptoMessageWrapper::new_message(&ack, session.kx_session.rx_as_array(), 1)?
                         .message(),
                 )
                 .await?;
 
+                // PairingRequest and SynAck used tx nonces 0 and 1, Ack used rx nonce 0
                 Ok(SbSession(Arc::new(RwLock::new(Session {
                     session: session.session,
                     session_keys: session.kx_session,
+                    ephemeral: session.ephemeral,
                     state: SessionState {
                         kp: session.state.kp,
                         remotekey: Some(session.remotekey),
                     },
                     stream: *self,
+                    tx_nonce: 2,
+                    rx_nonce: 1,
                 }))))
             } else {
                 let mut ack = PairingSynAck::default();
                 ack.success = false;
                 ack.message = "pairing request rejected".to_owned();
                 self.write_message(
-                    CryptoMessageWrapper::new_message(&ack, session.kx_session.rx_as_array())?
+                    CryptoMessageWrapper::new_message(&ack, session.kx_session.rx_as_array(), 1)?
                         .message(),
                 )
                 .await?;
@@ -297,57 +304,41 @@ where
     A: Unpin + Send + AsyncReadExt + AsyncWriteExt + Send + Sync + 'static,
 {
     pub async fn try_pair(mut self, state: SessionState, app_name: String) -> SbResult<PairStatus> {
-        let i = PairingInitiate {
-            pubkey: state.kp.public_key.iter().copied().collect(),
-        };
-        self.write_message(&i).await?;
-        let v: PairingAck = self.read_message().await?;
-
-        let session_id = v
-            .session
-            .ok_or_else(|| Error::CorruptHeader)?
-            .session
-            .ok_or_else(|| Error::CorruptHeader)?;
-
-        let ack_remote_key: PublicKey = v.pubkey.as_slice().try_into()?;
-
-        let s = dryoc::kx::Session::new_client(&state.kp, &ack_remote_key)?;
-
-        log::debug!("tx key {:?}", s.tx_as_slice());
-        log::debug!("rx key {:?}", s.rx_as_slice());
+        let h = self.handshake(&state).await?;
+        let s = h.session_keys;
+        let ack_remote_key = h.remotekey;
 
         if let Some(remotekey) = state.remotekey {
-            // TODO is the right
-            if remotekey != ack_remote_key {
-                return Err(Error::MitmDetected);
-            }
             Ok(PairStatus::Paired(SbSession(Arc::new(RwLock::new(
                 Session {
-                    session: session_id.as_uuid(),
+                    session: h.session_id,
                     session_keys: s,
+                    ephemeral: h.ephemeral,
                     state: SessionState {
                         kp: state.kp,
                         remotekey: Some(remotekey),
                     },
                     stream: self,
+                    tx_nonce: 0,
+                    rx_nonce: 0,
                 },
             )))))
         } else {
             let mut pr = PairingRequest::default();
             pr.name = app_name;
-            pr.session = v.session;
-            let pr = CryptoMessageWrapper::new_message(&pr, s.rx_as_array())?;
+            pr.session = h.header;
+            let pr = CryptoMessageWrapper::new_message(&pr, s.rx_as_array(), 0)?;
             self.write_message(pr.message()).await?;
 
             let fingerprint: StackByteArray<{ CRYPTO_GENERICHASH_BYTES_MIN }> =
-                GenericHash::hash(&i.pubkey, None::<&Key>).unwrap();
+                GenericHash::hash(&state.kp.public_key, None::<&Key>).unwrap();
             let words = Mnemonic::from_entropy(fingerprint.as_ref())?;
 
             let v: CryptoMessage = self.read_message().await?;
 
             let v = CryptoMessageWrapper::new(v);
 
-            let v: Ack = v.decrypt(s.tx_as_array())?;
+            let v: Ack = v.decrypt(s.tx_as_array(), 0)?;
 
             log::info!("got ack {}", v.success);
 
@@ -356,8 +347,9 @@ where
             }
 
             Ok(PairStatus::NotPaired(PairingSession {
-                session: session_id.as_uuid(),
+                session: h.session_id,
                 kx_session: s,
+                ephemeral: h.ephemeral,
                 state: SessionState {
                     kp: state.kp,
                     remotekey: state.remotekey,

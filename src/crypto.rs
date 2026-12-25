@@ -1,8 +1,9 @@
 use dryoc::{
-    constants::CRYPTO_KX_SESSIONKEYBYTES,
+    classic::crypto_sign::{crypto_sign_detached, crypto_sign_verify_detached},
+    constants::{CRYPTO_KX_SESSIONKEYBYTES, CRYPTO_SECRETBOX_NONCEBYTES, CRYPTO_SIGN_BYTES},
     dryocsecretbox::{DryocSecretBox, VecBox},
-    kx::{KeyPair, PublicKey},
-    rng::randombytes_buf,
+    keypair::StackKeyPair as KeyPair,
+    sign::{PublicKey, SecretKey, SigningKeyPair},
     types::{ByteArray, StackByteArray},
 };
 #[cfg(feature = "flutter")]
@@ -33,7 +34,8 @@ where
 #[derive(Serialize, Deserialize, Clone)]
 #[cfg_attr(feature = "flutter", frb(opaque))]
 pub struct SessionState {
-    pub kp: KeyPair,
+    /// Long-term ed25519 identity key, used only to sign/verify the ephemeral kx keys
+    pub kp: SigningKeyPair<PublicKey, SecretKey>,
     pub remotekey: Option<PublicKey>,
 }
 
@@ -66,7 +68,7 @@ impl EncodeB64<CryptoConfig> for SessionState {
             })
             .transpose()?;
         Ok(Self {
-            kp: KeyPair {
+            kp: SigningKeyPair {
                 secret_key: secretkey
                     .as_slice()
                     .try_into()
@@ -92,7 +94,7 @@ impl EncodeB64<CryptoConfig> for SessionState {
 
 impl Default for SessionState {
     fn default() -> Self {
-        let kp = KeyPair::gen();
+        let kp = SigningKeyPair::gen_with_defaults();
         Self {
             kp,
             remotekey: None,
@@ -106,8 +108,36 @@ pub type KxSession =
 pub struct Session<A> {
     pub session: Uuid,
     pub session_keys: KxSession,
+    /// Per-session ephemeral kx keypair used to derive session_keys
+    pub ephemeral: KeyPair,
     pub state: SessionState,
     pub stream: ProtoStream<A>,
+    /// Nonce for the next outgoing message, starts at zero
+    pub tx_nonce: u64,
+    /// Expected nonce for the next incoming message, starts at zero
+    pub rx_nonce: u64,
+}
+
+/// Sign `a || b` with a long-term ed25519 key
+pub fn sign_concat(
+    kp: &SigningKeyPair<PublicKey, SecretKey>,
+    a: &[u8],
+    b: &[u8],
+) -> SbResult<Vec<u8>> {
+    let message = [a, b].concat();
+    let mut sig = [0u8; CRYPTO_SIGN_BYTES];
+    crypto_sign_detached(&mut sig, &message, kp.secret_key.as_array())?;
+    Ok(sig.to_vec())
+}
+
+/// Verify a detached ed25519 signature over `a || b`
+pub fn verify_concat(remote: &PublicKey, sig: &[u8], a: &[u8], b: &[u8]) -> SbResult<()> {
+    let message = [a, b].concat();
+    let sig: &[u8; CRYPTO_SIGN_BYTES] = sig
+        .try_into()
+        .map_err(|_| Error::Crypto("Signature wrong size".to_owned()))?;
+    crypto_sign_verify_detached(sig, &message, remote.as_array())
+        .map_err(|_| Error::Crypto("Invalid signature".to_owned()))
 }
 
 impl<A> Session<A>
@@ -129,7 +159,12 @@ where
     where
         M: Message + GetType + Default,
     {
-        let cm = CryptoMessageWrapper::new_message(&message, self.session_keys.rx_as_array())?;
+        let cm = CryptoMessageWrapper::new_message(
+            &message,
+            self.session_keys.rx_as_array(),
+            self.tx_nonce,
+        )?;
+        self.tx_nonce += 1;
         self.stream.write_message(cm.message()).await
     }
 
@@ -139,7 +174,9 @@ where
     {
         let cm: CryptoMessage = self.stream.read_message().await?;
         let w = CryptoMessageWrapper::new(cm);
-        w.decrypt(self.session_keys.tx_as_array())
+        let m = w.decrypt(self.session_keys.tx_as_array(), self.rx_nonce)?;
+        self.rx_nonce += 1;
+        Ok(m)
     }
 }
 
@@ -154,6 +191,13 @@ pub fn hash_as_uuid(bytes: &[u8]) -> SbResult<Uuid> {
 
 pub struct CryptoMessageWrapper(CryptoMessage);
 
+/// Expand a counter nonce to a secretbox nonce: big-endian u64 followed by zeros
+fn nonce_bytes(nonce: u64) -> [u8; CRYPTO_SECRETBOX_NONCEBYTES] {
+    let mut n = [0u8; CRYPTO_SECRETBOX_NONCEBYTES];
+    n[..8].copy_from_slice(&nonce.to_be_bytes());
+    n
+}
+
 impl CryptoMessageWrapper {
     pub fn new(cm: CryptoMessage) -> Self {
         Self(cm)
@@ -163,12 +207,15 @@ impl CryptoMessageWrapper {
         &self.0
     }
 
-    pub fn new_message<M>(message: &M, key: &[u8; CRYPTO_KX_SESSIONKEYBYTES]) -> SbResult<Self>
+    pub fn new_message<M>(
+        message: &M,
+        key: &[u8; CRYPTO_KX_SESSIONKEYBYTES],
+        nonce: u64,
+    ) -> SbResult<Self>
     where
         M: Message + GetType + Default + Send,
     {
-        let nonce = randombytes_buf(24);
-        let n: [u8; 24] = nonce.clone().try_into().unwrap();
+        let n = nonce_bytes(nonce);
         let mut m = Vec::new();
         ProtoStream::new(&mut m).write_message_sync(message)?;
         assert_ne!(m.len(), 0);
@@ -180,15 +227,21 @@ impl CryptoMessageWrapper {
         }))
     }
 
-    pub fn decrypt<M>(self, key: &[u8; CRYPTO_KX_SESSIONKEYBYTES]) -> SbResult<M>
+    pub fn decrypt<M>(
+        self,
+        key: &[u8; CRYPTO_KX_SESSIONKEYBYTES],
+        expected_nonce: u64,
+    ) -> SbResult<M>
     where
         M: Message + GetType + Default + Send,
     {
-        let nonce: [u8; 24] = self
-            .0
-            .nonce
-            .try_into()
-            .map_err(|_| Error::Crypto("Nonce wrong size".to_owned()))?;
+        if self.0.nonce != expected_nonce {
+            return Err(Error::Crypto(format!(
+                "Nonce mismatch: expected {} got {}",
+                expected_nonce, self.0.nonce
+            )));
+        }
+        let nonce = nonce_bytes(self.0.nonce);
         let bytes = VecBox::from_bytes(&self.0.encrypted)
             .map_err(|_| Error::Crypto("Decrypt vecbox failed".to_owned()))?;
 
@@ -213,14 +266,16 @@ mod tests {
             ack_maybe_message: Some(AckMaybeMessage::Text("()".to_owned())),
         };
 
-        let kp = KeyPair::gen();
-        let remote = KeyPair::gen();
+        let kp = KeyPair::gen_with_defaults();
+        let remote = KeyPair::gen_with_defaults();
 
         let key: KxSession = dryoc::kx::Session::new_client(&kp, &remote.public_key).unwrap();
 
         let cm =
-            CryptoMessageWrapper::new_message(&m, key.tx_as_array()).expect("failed to encrypt");
-        let nm: Ack = cm.decrypt(key.tx_as_array()).expect("failed to decrypt");
+            CryptoMessageWrapper::new_message(&m, key.tx_as_array(), 5).expect("failed to encrypt");
+        let bad = CryptoMessageWrapper::new(cm.message().clone());
+        assert!(bad.decrypt::<Ack>(key.tx_as_array(), 4).is_err());
+        let nm: Ack = cm.decrypt(key.tx_as_array(), 5).expect("failed to decrypt");
         assert!(nm.success);
         assert_eq!(m, nm);
     }
