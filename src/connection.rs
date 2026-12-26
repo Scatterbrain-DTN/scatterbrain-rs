@@ -48,16 +48,52 @@ impl From<SocketAddr> for HostRecord {
     }
 }
 
+/// How long to browse mdns for a fresh record after every address failed
+const RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl HostRecord {
     #[cfg(not(feature = "flutter"))]
     pub async fn connect(self) -> SbResult<ProtoStream<TcpStream>> {
         self.connect_impl().await
     }
 
+    /// Connect to the first reachable address. If none are reachable the record may be
+    /// stale (the phone restarted its server on a new port or address), so resolve the
+    /// service again over mdns and retry once with the fresh record
     pub(crate) async fn connect_impl(self) -> SbResult<ProtoStream<TcpStream>> {
-        for addr in self.addr {
+        match self.try_connect().await {
+            Err(Error::NoAddr) => {
+                log::warn!(
+                    "no reachable address for {} port {}, resolving again",
+                    self.name,
+                    self.port
+                );
+                match self.resolve_again(RESOLVE_TIMEOUT).await {
+                    Ok(Some(fresh)) => {
+                        log::info!(
+                            "resolved {} again as {} port {} {:?}",
+                            self.name,
+                            fresh.name,
+                            fresh.port,
+                            fresh.addr
+                        );
+                        fresh.try_connect().await
+                    }
+                    Ok(None) => Err(Error::NoAddr),
+                    Err(err) => {
+                        log::warn!("failed to resolve {} again: {}", self.name, err);
+                        Err(Error::NoAddr)
+                    }
+                }
+            }
+            res => res,
+        }
+    }
+
+    async fn try_connect(&self) -> SbResult<ProtoStream<TcpStream>> {
+        for addr in self.addr.iter() {
             println!("attempting to connect to {}", addr);
-            match TcpStream::connect((addr, self.port)).await {
+            match TcpStream::connect((*addr, self.port)).await {
                 Ok(c) => return Ok(ProtoStream::new(c)),
                 Err(err) => log::warn!("Failed to connect to {}: {}", addr, err),
             }
@@ -168,7 +204,7 @@ where
             let mut pr = PairingRequest::default();
             pr.name = app_name;
             pr.session = h.header;
-            let pr = CryptoMessageWrapper::new_message(&pr, s.rx_as_array(), 0)?;
+            let pr = CryptoMessageWrapper::new_message(&pr, s.tx_as_array(), 0)?;
             self.write_message(pr.message()).await?;
             let fingerprint: StackByteArray<{ CRYPTO_GENERICHASH_BYTES_MIN }> =
                 GenericHash::hash(&state.kp.public_key, None::<&Key>).unwrap();
@@ -179,7 +215,7 @@ where
 
             let v = CryptoMessageWrapper::new(v);
 
-            let ack: Ack = v.decrypt(s.tx_as_array(), 0)?;
+            let ack: Ack = v.decrypt(s.rx_as_array(), 0)?;
 
             log::info!("got ack {}", ack.success);
 
@@ -188,7 +224,7 @@ where
                 synack.success = false;
                 synack.message = "Pairing request rejected".to_owned();
                 self.write_message(
-                    CryptoMessageWrapper::new_message(&ack, s.rx_as_array(), 1)?.message(),
+                    CryptoMessageWrapper::new_message(&ack, s.tx_as_array(), 1)?.message(),
                 )
                 .await?;
                 return Err(Error::PairingFailed);
@@ -196,7 +232,7 @@ where
 
             synack.success = true;
             self.write_message(
-                CryptoMessageWrapper::new_message(&synack, s.rx_as_array(), 1)?.message(),
+                CryptoMessageWrapper::new_message(&synack, s.tx_as_array(), 1)?.message(),
             )
             .await?;
 

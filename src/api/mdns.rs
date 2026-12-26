@@ -8,13 +8,16 @@ pub use std::{
 use flutter_rust_bridge::BaseAsyncRuntime;
 #[cfg(feature = "flutter")]
 use flutter_rust_bridge::{frb, DartFnFuture, JoinHandle};
-pub use mdns_sd::{ServiceDaemon, ServiceEvent};
+pub use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 pub use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use tokio_util::sync::CancellationToken;
 
 #[cfg(feature = "flutter")]
 use super::error::Error;
 use crate::error::SbResult;
+
+/// Scatterbrain mdns service type
+const SERVICE_TYPE: &str = "_sbd._tcp.local.";
 
 pub type HostRecords<'a> = tokio::sync::RwLockReadGuard<'a, BTreeMap<String, HostRecord>>;
 
@@ -66,6 +69,63 @@ impl HostRecord {
     #[frb(sync)]
     pub fn get_name(&self) -> String {
         self.name.clone()
+    }
+}
+
+impl HostRecord {
+    pub(crate) fn from_service_info(info: &ServiceInfo) -> Self {
+        HostRecord {
+            name: info
+                .get_fullname()
+                .trim_end_matches(info.get_type())
+                .trim_end_matches(".")
+                .to_owned(),
+            addr: info.get_addresses().iter().copied().collect(),
+            port: info.get_port(),
+        }
+    }
+
+    /// How well a freshly resolved record matches this (possibly stale) one: an exact
+    /// instance name match beats a record that only shares an address with this one,
+    /// e.g. the same phone re-registered as "name (2)" after an NSD name conflict
+    fn match_quality(&self, candidate: &HostRecord) -> u8 {
+        if candidate.name == self.name {
+            2
+        } else if !candidate.addr.is_disjoint(&self.addr) {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Browse mdns for up to `timeout` to find a current record for this service.
+    /// Returns as soon as the same instance name resolves, otherwise the first record
+    /// sharing an address with this one, if any
+    pub(crate) async fn resolve_again(
+        &self,
+        timeout: std::time::Duration,
+    ) -> SbResult<Option<HostRecord>> {
+        let mdns = ServiceDaemon::new()?;
+        let receiver = mdns.browse(SERVICE_TYPE)?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut best: Option<(u8, HostRecord)> = None;
+        while let Ok(Ok(event)) = tokio::time::timeout_at(deadline, receiver.recv_async()).await {
+            if let ServiceEvent::ServiceResolved(info) = event {
+                let candidate = HostRecord::from_service_info(&info);
+                let quality = self.match_quality(&candidate);
+                if quality > best.as_ref().map(|(q, _)| *q).unwrap_or(0) {
+                    best = Some((quality, candidate));
+                    if quality == 2 {
+                        break;
+                    }
+                }
+            }
+        }
+        // wait for the daemon to acknowledge so it doesn't log a closed-channel error
+        if let Ok(status) = mdns.shutdown() {
+            let _ = status.recv_async().await;
+        }
+        Ok(best.map(|(_, r)| r))
     }
 }
 
@@ -216,10 +276,7 @@ impl ServiceScannerInner {
         Fut: Future<Output = SbResult<()>>,
     {
         let mdns = ServiceDaemon::new()?;
-
-        // Scatterbrain mdns service type
-        let service_type = "_sbd._tcp.local.";
-        let receiver = mdns.browse(service_type)?;
+        let receiver = mdns.browse(SERVICE_TYPE)?;
         while let Some(event) = tokio::select! {
            event =  receiver.recv_async() => {
               Some(event)
@@ -232,22 +289,7 @@ impl ServiceScannerInner {
                 Ok(ServiceEvent::ServiceResolved(info)) => {
                     self.devices.write().await.insert(
                         info.get_fullname().to_owned(),
-                        HostRecord {
-                            name: info
-                                .get_fullname()
-                                .trim_end_matches(info.get_type())
-                                .trim_end_matches(".")
-                                .to_owned(),
-                            addr: info
-                                .get_addresses()
-                                .into_iter()
-                                .map(|v| v.clone())
-                                .collect::<BTreeSet<_>>()
-                                .into_iter()
-                                .map(|v| v.into())
-                                .collect(),
-                            port: info.get_port(),
-                        },
+                        HostRecord::from_service_info(&info),
                     );
                 }
                 Ok(ServiceEvent::ServiceRemoved(_, fullname)) => {
@@ -258,5 +300,32 @@ impl ServiceScannerInner {
             cb(self.devices.read().await).await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    fn rec(name: &str, addrs: &[&str], port: u16) -> HostRecord {
+        HostRecord {
+            name: name.to_owned(),
+            addr: addrs.iter().map(|a| a.parse().unwrap()).collect(),
+            port,
+        }
+    }
+
+    #[test]
+    fn match_quality() {
+        let stale = rec("sb120", &["172.22.17.231", "2607:fb90::35"], 37739);
+        // same instance, new port and address
+        assert_eq!(stale.match_quality(&rec("sb120", &["10.0.0.5"], 40000)), 2);
+        // re-registered under a conflict name on the same host
+        assert_eq!(
+            stale.match_quality(&rec("sb120 (2)", &["172.22.17.231"], 37225)),
+            1
+        );
+        // unrelated device
+        assert_eq!(stale.match_quality(&rec("other", &["10.0.0.9"], 1234)), 0);
     }
 }

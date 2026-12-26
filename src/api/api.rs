@@ -266,7 +266,7 @@ where
                 let mut ack = PairingSynAck::default();
                 ack.success = true;
                 self.write_message(
-                    CryptoMessageWrapper::new_message(&ack, session.kx_session.rx_as_array(), 1)?
+                    CryptoMessageWrapper::new_message(&ack, session.kx_session.tx_as_array(), 1)?
                         .message(),
                 )
                 .await?;
@@ -289,7 +289,7 @@ where
                 ack.success = false;
                 ack.message = "pairing request rejected".to_owned();
                 self.write_message(
-                    CryptoMessageWrapper::new_message(&ack, session.kx_session.rx_as_array(), 1)?
+                    CryptoMessageWrapper::new_message(&ack, session.kx_session.tx_as_array(), 1)?
                         .message(),
                 )
                 .await?;
@@ -327,7 +327,7 @@ where
             let mut pr = PairingRequest::default();
             pr.name = app_name;
             pr.session = h.header;
-            let pr = CryptoMessageWrapper::new_message(&pr, s.rx_as_array(), 0)?;
+            let pr = CryptoMessageWrapper::new_message(&pr, s.tx_as_array(), 0)?;
             self.write_message(pr.message()).await?;
 
             let fingerprint: StackByteArray<{ CRYPTO_GENERICHASH_BYTES_MIN }> =
@@ -338,7 +338,7 @@ where
 
             let v = CryptoMessageWrapper::new(v);
 
-            let v: Ack = v.decrypt(s.tx_as_array(), 0)?;
+            let v: Ack = v.decrypt(s.rx_as_array(), 0)?;
 
             log::info!("got ack {}", v.success);
 

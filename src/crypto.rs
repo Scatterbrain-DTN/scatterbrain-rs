@@ -137,7 +137,7 @@ pub fn verify_concat(remote: &PublicKey, sig: &[u8], a: &[u8], b: &[u8]) -> SbRe
         .try_into()
         .map_err(|_| Error::Crypto("Signature wrong size".to_owned()))?;
     crypto_sign_verify_detached(sig, &message, remote.as_array())
-        .map_err(|_| Error::Crypto("Invalid signature".to_owned()))
+        .map_err(|e| Error::Crypto(format!("Invalid signature: {e}")))
 }
 
 impl<A> Session<A>
@@ -161,7 +161,7 @@ where
     {
         let cm = CryptoMessageWrapper::new_message(
             &message,
-            self.session_keys.rx_as_array(),
+            self.session_keys.tx_as_array(),
             self.tx_nonce,
         )?;
         self.tx_nonce += 1;
@@ -174,7 +174,7 @@ where
     {
         let cm: CryptoMessage = self.stream.read_message().await?;
         let w = CryptoMessageWrapper::new(cm);
-        let m = w.decrypt(self.session_keys.tx_as_array(), self.rx_nonce)?;
+        let m = w.decrypt(self.session_keys.rx_as_array(), self.rx_nonce)?;
         self.rx_nonce += 1;
         Ok(m)
     }
